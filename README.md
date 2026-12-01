@@ -6,7 +6,7 @@ with nothing but the standard library:
 
 - connect to a server with a user and password;
 - publish a message with an id (`Nats-Msg-Id`) and wait for the stream to
-  confirm it stored it, once;
+  confirm it stored it;
 - fetch the next message of a durable pull consumer, and answer it: `Ack`,
   `Nak` (with an optional delay), `InProgress` or `Term`.
 
@@ -41,23 +41,35 @@ the client dials, and refuses one that carries credentials.
 - A `Client` serves one goroutine at a time. A process that publishes and
   fetches at once uses two clients.
 - `Publish` dials once more and sends again when a connection kept open
-  between calls turns out dead. Give every message an id, so the stream
-  stores it once.
+  between calls turns out dead. Give every message an id: the stream stores
+  a message once per id within its duplicate window (two minutes unless the
+  stream sets another), so a resend inside that window is not stored again.
 - A fetched message is delivered at least once: an answer is not confirmed by
   the server, so a lost `Ack` means the message comes again after the
   consumer's acknowledgement wait. Handle messages idempotently.
 - Errors to inspect with `errors.Is` or `errors.As`: `ErrNoMessage`,
-  `ErrNoConsumer`, `ErrNoStream`, `*Refused` (the stream turned a message
-  down) and `*StatusError` (the consumer answered with another status).
+  `ErrNoConsumer`, `ErrNoStream`, `*Refused` (the stream answered a publish
+  with an error; `Temporary` says whether a later retry may succeed) and
+  `*StatusError` (the consumer answered with another status).
+- Every call honours its context, the handshake and each write included,
+  within the client's `Timeout`. A fetch the caller abandons keeps nothing
+  behind: each fetch has its own subscription, so a message the server still
+  sends for it never reaches a later fetch, and comes again after its
+  acknowledgement wait.
 - A message larger than the server's `max_payload` is refused before it is
-  sent. Messages are read up to that limit, at most 64 MiB.
+  sent. Messages are read up to that limit, at most 64 MiB, and protocol
+  lines up to 64 KiB: a server that sends more loses the connection.
 - Errors never repeat the password or a URL that may hold one.
 
 Checked against nats-server 2.14.
 
-## Development
+## Contributing
 
-Go 1.24 or later to use it. To work on it:
+Go 1.24 or later to use it. It stays small and generic: standard library
+only, nothing about a particular deployment, and new behaviour only when a
+caller needs it. Tests use the fake server in `natslite_test.go`, never a
+real server or credential. Comments only where the code cannot say it. To
+work on it:
 
 ```sh
 nix develop    # the pinned Go toolchain

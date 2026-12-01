@@ -10,6 +10,7 @@ import (
 	"time"
 )
 
+// ErrNoStream also means JetStream is unavailable.
 var ErrNoStream = errors.New("natslite: no stream stores this subject")
 
 var ErrNoMessage = errors.New("natslite: no message")
@@ -17,15 +18,22 @@ var ErrNoMessage = errors.New("natslite: no message")
 // ErrNoConsumer also means JetStream is unavailable.
 var ErrNoConsumer = errors.New("natslite: no such stream or consumer")
 
-// Refused is final: sending the message again gets the same answer.
+// Refused is the stream's error answer to a publish.
 type Refused struct {
-	Code        int
+	Code int
+	// ErrCode is JetStream's own error code, such as 10054 for a message
+	// over the stream's limit.
+	ErrCode     int
 	Description string
 }
 
 func (r *Refused) Error() string {
 	return fmt.Sprintf("natslite: stream refused: %d %s", r.Code, r.Description)
 }
+
+// Temporary reports whether sending the message again later may succeed,
+// as when the server lacks resources or the stream has no leader.
+func (r *Refused) Temporary() bool { return r.Code >= 500 || r.Code == 429 }
 
 type StatusError struct {
 	Code        string
@@ -118,10 +126,10 @@ func (c *Client) publish(ctx context.Context, subject, id string, data []byte) (
 		return Ack{}, fmt.Errorf("natslite: message of %d bytes exceeds the server's limit of %d", total, l.maxPayload)
 	}
 	to := c.request(l)
-	if err := c.send(l, fmt.Sprintf("HPUB %s %s %d %d\r\n%s%s\r\n", subject, to, len(header), total, header, data)); err != nil {
+	if err := c.send(ctx, l, fmt.Sprintf("HPUB %s %s %d %d\r\n%s%s\r\n", subject, to, len(header), total, header, data)); err != nil {
 		return Ack{}, err
 	}
-	r, err := c.await(ctx, l, func(r reply) bool { return r.subject == to }, c.timeout())
+	r, err := c.await(ctx, l, func(r reply) bool { return r.sid == inboxSID && r.subject == to }, c.timeout())
 	if err != nil {
 		return Ack{}, err
 	}
@@ -136,6 +144,7 @@ func confirmation(r reply) (Ack, error) {
 		Ack
 		Error *struct {
 			Code        int    `json:"code"`
+			ErrCode     int    `json:"err_code"`
 			Description string `json:"description"`
 		} `json:"error"`
 	}
@@ -143,7 +152,7 @@ func confirmation(r reply) (Ack, error) {
 		return Ack{}, fmt.Errorf("natslite: unreadable confirmation: %w", err)
 	}
 	if a.Error != nil {
-		return Ack{}, &Refused{Code: a.Error.Code, Description: a.Error.Description}
+		return Ack{}, &Refused{Code: a.Error.Code, ErrCode: a.Error.ErrCode, Description: a.Error.Description}
 	}
 	if a.Stream == "" {
 		return Ack{}, errors.New("natslite: the confirmation names no stream")
@@ -162,17 +171,18 @@ func (c *Client) Fetch(ctx context.Context, stream, consumer string, wait time.D
 	if err != nil {
 		return Message{}, err
 	}
-	to := c.request(l)
+	// Each pull has its own subscription, so a message the server sends to
+	// an abandoned pull is never taken for this one's; it comes again after
+	// its acknowledgement wait.
+	c.sid++
+	sid, to := strconv.Itoa(c.sid), "_INBOX."+NewID()
 	body := fmt.Sprintf(`{"batch":1,"expires":%d}`, wait.Nanoseconds())
-	if err := c.send(l, fmt.Sprintf("PUB $JS.API.CONSUMER.MSG.NEXT.%s.%s %s %d\r\n%s\r\n", stream, consumer, to, len(body), body)); err != nil {
+	if err := c.send(ctx, l, fmt.Sprintf("SUB %s %s\r\nPUB $JS.API.CONSUMER.MSG.NEXT.%s.%s %s %d\r\n%s\r\n", to, sid, stream, consumer, to, len(body), body)); err != nil {
 		return Message{}, err
 	}
-	// A message comes on its own subject, possibly one an abandoned earlier
-	// request left behind; a status comes on this request's inbox.
+	defer c.unsubscribe(ctx, sid)
 	for {
-		r, err := c.await(ctx, l, func(r reply) bool {
-			return r.subject == to || r.status == "" && strings.HasPrefix(r.reply, "$JS.ACK.")
-		}, wait+c.timeout())
+		r, err := c.await(ctx, l, func(r reply) bool { return r.sid == sid }, wait+c.timeout())
 		if err != nil {
 			return Message{}, err
 		}
@@ -189,6 +199,16 @@ func (c *Client) Fetch(ctx context.Context, stream, consumer string, wait time.D
 			return Message{}, &StatusError{Code: r.status, Description: r.description}
 		}
 	}
+}
+
+// unsubscribe outlives a cancelled fetch, within the client's timeout.
+func (c *Client) unsubscribe(ctx context.Context, sid string) {
+	if c.link == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeout())
+	defer cancel()
+	_ = c.send(ctx, c.link, "UNSUB "+sid+"\r\n")
 }
 
 func (c *Client) Ack(ctx context.Context, m Message) error { return c.answer(ctx, m, "+ACK") }
@@ -216,5 +236,5 @@ func (c *Client) answer(ctx context.Context, m Message, verb string) error {
 	if err != nil {
 		return err
 	}
-	return c.send(l, fmt.Sprintf("PUB %s %d\r\n%s\r\n", m.ack, len(verb), verb))
+	return c.send(ctx, l, fmt.Sprintf("PUB %s %d\r\n%s\r\n", m.ack, len(verb), verb))
 }

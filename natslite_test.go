@@ -14,33 +14,38 @@ import (
 	"time"
 )
 
-// fakeServer speaks enough NATS to exercise the client. Publishes are
-// confirmed by a stream "S", except on the subject no.stream (no responders)
-// and refused.subject (a stream error). Each fetch request takes the next
-// scripted answer:
+// fakeServer speaks enough NATS to exercise the client, routing every
+// delivery through the client's subscriptions as a server does. Publishes
+// are confirmed by a stream "S", except on no.stream (no responders),
+// refused.subject (a final error) and busy.subject (a temporary one). Each
+// fetch takes the next scripted answer:
 //
-//   - msg: a stored message with headers and an acknowledgement subject
-//   - plain: the same without headers
+//   - msg, plain: a stored message, with or without headers
 //   - 404, 408, 409, 503: that status
 //   - hb: an idle heartbeat (100), then a message
-//   - late: the 408 of an earlier request, then a message
+//   - late: the 408 of the previous pull, then a message
+//   - stale: a message for the previous pull, then one for this pull
 //   - ping: a PING, then a message once the PONG came back
 //   - big: a message larger than the server's limit
+//   - long: a protocol line longer than the client accepts
 //   - silent: nothing
 //   - drop: the connection closes
 //
-// With no answer left a fetch gets 404.
+// With no answer left a fetch gets 404. keepSubs ignores UNSUB, as a server
+// that has not processed it yet; mute accepts and never greets.
 type fakeServer struct {
-	ln       net.Listener
-	greeting string
-	refuse   bool
+	ln net.Listener
 
 	mu        sync.Mutex
+	greeting  string
+	refuse    bool
+	keepSubs  bool
+	mute      bool
 	answers   []string
 	connects  []string
 	published []string
 	acks      []string
-	pongs     int
+	unsubs    []string
 	conns     []net.Conn
 	seen      map[string]bool
 }
@@ -66,6 +71,12 @@ func newServer(t *testing.T, answers ...string) *fakeServer {
 		}
 	}()
 	return s
+}
+
+func (s *fakeServer) set(f func(*fakeServer)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f(s)
 }
 
 func (s *fakeServer) client() *Client {
@@ -98,20 +109,40 @@ func (s *fakeServer) serve(c net.Conn) {
 		fmt.Fprintf(c, format, args...)
 	}
 	s.mu.Lock()
-	greeting, refuse := s.greeting, s.refuse
+	greeting, refuse, mute := s.greeting, s.refuse, s.mute
 	s.mu.Unlock()
+	if mute {
+		_, _ = io.Copy(io.Discard, c)
+		return
+	}
 	out("INFO %s\r\n", greeting)
 	r := bufio.NewReader(c)
-	status := func(to, line string) {
-		h := "NATS/1.0 " + line + "\r\n\r\n"
-		out("HMSG %s 1 %d %d\r\n%s\r\n", to, len(h), len(h), h)
+	subs := map[string]string{} // subject or "prefix.*" to sid
+	sidFor := func(to string) (string, bool) {
+		if sid, ok := subs[to]; ok {
+			return sid, true
+		}
+		if i := strings.LastIndex(to, "."); i > 0 {
+			sid, ok := subs[to[:i]+".*"]
+			return sid, ok
+		}
+		return "", false
 	}
-	stored := func() {
-		h := "NATS/1.0\r\nNats-Msg-Id: m1\r\nNats-Msg-Id: m2\r\n\r\n"
-		body := `{"event":"created"}`
-		out("HMSG company.files.utsuri.created 1 $JS.ACK.S.c.2.7.3.1700000000000000000.4 %d %d\r\n%s%s\r\n", len(h), len(h)+len(body), h, body)
+	status := func(to, line string) {
+		if sid, ok := sidFor(to); ok {
+			h := "NATS/1.0 " + line + "\r\n\r\n"
+			out("HMSG %s %s %d %d\r\n%s\r\n", to, sid, len(h), len(h), h)
+		}
+	}
+	stored := func(to, id string) {
+		if sid, ok := sidFor(to); ok {
+			h := "NATS/1.0\r\nNats-Msg-Id: " + id + "\r\nNats-Msg-Id: again\r\n\r\n"
+			body := `{"event":"created"}`
+			out("HMSG company.files.utsuri.created %s $JS.ACK.S.c.2.7.3.1700000000000000000.4 %d %d\r\n%s%s\r\n", sid, len(h), len(h)+len(body), h, body)
+		}
 	}
 	pong := make(chan struct{}, 1)
+	previous := ""
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -123,9 +154,7 @@ func (s *fakeServer) serve(c net.Conn) {
 		}
 		switch f[0] {
 		case "CONNECT":
-			s.mu.Lock()
-			s.connects = append(s.connects, strings.TrimSpace(line[8:]))
-			s.mu.Unlock()
+			s.set(func(s *fakeServer) { s.connects = append(s.connects, strings.TrimSpace(line[8:])) })
 			if refuse {
 				out("-ERR 'Authorization Violation'\r\n")
 				return
@@ -133,10 +162,21 @@ func (s *fakeServer) serve(c net.Conn) {
 		case "PING":
 			out("PONG\r\n")
 		case "PONG":
-			s.mu.Lock()
-			s.pongs++
-			s.mu.Unlock()
 			pong <- struct{}{}
+		case "SUB":
+			subs[f[1]] = f[2]
+		case "UNSUB":
+			s.mu.Lock()
+			s.unsubs = append(s.unsubs, f[1])
+			keep := s.keepSubs
+			s.mu.Unlock()
+			if !keep {
+				for k, v := range subs {
+					if v == f[1] {
+						delete(subs, k)
+					}
+				}
+			}
 		case "HPUB":
 			hsize, _ := strconv.Atoi(f[3])
 			total, _ := strconv.Atoi(f[4])
@@ -153,15 +193,17 @@ func (s *fakeServer) serve(c net.Conn) {
 			s.seen[id] = true
 			n := len(s.published)
 			s.mu.Unlock()
+			sid, _ := sidFor(f[2])
+			answer := func(a string) { out("MSG %s %s %d\r\n%s\r\n", f[2], sid, len(a), a) }
 			switch f[1] {
 			case "no.stream":
 				status(f[2], "503")
 			case "refused.subject":
-				a := `{"error":{"code":400,"description":"too big"}}`
-				out("MSG %s 1 %d\r\n%s\r\n", f[2], len(a), a)
+				answer(`{"error":{"code":400,"err_code":10054,"description":"message size exceeds maximum allowed"}}`)
+			case "busy.subject":
+				answer(`{"error":{"code":503,"err_code":10023,"description":"insufficient resources"}}`)
 			default:
-				a := fmt.Sprintf(`{"stream":"S","seq":%d,"duplicate":%t}`, n, dup)
-				out("MSG %s 1 %d\r\n%s\r\n", f[2], len(a), a)
+				answer(fmt.Sprintf(`{"stream":"S","seq":%d,"duplicate":%t}`, n, dup))
 			}
 		case "PUB":
 			size, _ := strconv.Atoi(f[len(f)-1])
@@ -170,31 +212,36 @@ func (s *fakeServer) serve(c net.Conn) {
 				return
 			}
 			if strings.HasPrefix(f[1], "$JS.ACK.") {
-				s.mu.Lock()
-				s.acks = append(s.acks, f[1]+" "+string(body[:size]))
-				s.mu.Unlock()
+				s.set(func(s *fakeServer) { s.acks = append(s.acks, f[1]+" "+string(body[:size])) })
 				continue
 			}
 			to := f[2]
 			switch a := s.next(); a {
 			case "msg":
-				stored()
+				stored(to, "m1")
 			case "plain":
-				out("MSG company.x 1 $JS.ACK.S.c.1.8.4.1700000000000000000.0 2\r\nhi\r\n")
+				if sid, ok := sidFor(to); ok {
+					out("MSG company.x %s $JS.ACK.S.c.1.8.4.1700000000000000000.0 2\r\nhi\r\n", sid)
+				}
 			case "hb":
 				status(to, "100 Idle Heartbeat")
-				stored()
+				stored(to, "m1")
 			case "late":
-				status(to[:strings.LastIndex(to, ".")]+".0", "408 Request Timeout")
-				stored()
+				status(previous, "408 Request Timeout")
+				stored(to, "m1")
+			case "stale":
+				stored(previous, "old")
+				stored(to, "new")
 			case "ping":
 				out("PING\r\n")
 				go func() {
 					<-pong
-					stored()
+					stored(to, "m1")
 				}()
 			case "big":
-				out("MSG company.x 1 $JS.ACK.S.c.1.8.4.1.0 2000000\r\n")
+				out("MSG company.x 9 $JS.ACK.S.c.1.8.4.1.0 2000000\r\n")
+			case "long":
+				out("INFO {\"x\":\"%s\"}\r\n", strings.Repeat("x", 70<<10))
 			case "silent":
 			case "drop":
 				return
@@ -203,6 +250,7 @@ func (s *fakeServer) serve(c net.Conn) {
 			default:
 				status(to, a)
 			}
+			previous = to
 		}
 	}
 }
@@ -213,12 +261,15 @@ func TestAddress(t *testing.T) {
 		"broker":                              "broker:4222",
 		" nats://broker:5222,nats://b2:4222 ": "broker:5222",
 		"10.0.0.1:4222":                       "10.0.0.1:4222",
+		"nats://[::1]":                        "[::1]:4222",
+		"::1":                                 "[::1]:4222",
+		"[::1]:5222":                          "[::1]:5222",
 	} {
 		if got, err := Address(in); err != nil || got != want {
 			t.Errorf("Address(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"", "nats://user:pw@broker:4222", "nats://broker/x", "tls://a b"} {
+	for _, in := range []string{"", ":4222", "nats://:4222", "nats://user:pw@broker:4222", "nats://broker/x", "tls://a b"} {
 		_, err := Address(in)
 		if err == nil || strings.Contains(err.Error(), "pw") {
 			t.Errorf("Address(%q) = %v, want a refusal that does not repeat it", in, err)
@@ -477,5 +528,105 @@ func TestMeta(t *testing.T) {
 		if _, ok := (Message{ack: ack}).Meta(); ok {
 			t.Errorf("%q read as a delivery", ack)
 		}
+	}
+}
+
+func TestAnAbandonedPullNeverFeedsAnother(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		s := newServer(t, "silent", "stale")
+		s.set(func(s *fakeServer) { s.keepSubs = keep })
+		c := s.client()
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		if _, err := c.Fetch(ctx, "S", "old", time.Minute); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("abandoned pull: %v", err)
+		}
+		cancel()
+		m, err := c.Fetch(context.Background(), "S", "new", time.Second)
+		if err != nil || m.Header["Nats-Msg-Id"] != "new" {
+			t.Fatalf("keepSubs %v: the next pull got %+v, %v", keep, m, err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for {
+			s.mu.Lock()
+			unsubs := strings.Join(s.unsubs, ",")
+			s.mu.Unlock()
+			if unsubs == "2,3" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("unsubscribed %q", unsubs)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		c.Close()
+	}
+}
+
+// blocked is a client whose connection nobody reads: every write blocks.
+func blocked(t *testing.T) *Client {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { b.Close() })
+	dead := make(chan struct{})
+	close(dead)
+	return &Client{Timeout: time.Minute, link: &link{conn: a, timeout: time.Minute, dead: dead, replies: make(chan reply)}}
+}
+
+func TestWritesHonourTheCallersContext(t *testing.T) {
+	m := Message{ack: "$JS.ACK.S.c.1.1.1.1.0"}
+	c := blocked(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := c.Ack(ctx, m); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 500*time.Millisecond || c.link != nil {
+		t.Fatalf("deadline: %v after %v", err, time.Since(start))
+	}
+	c = blocked(t)
+	ctx, cancel = context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, cancel)
+	if err := c.Ack(ctx, m); !errors.Is(err, context.Canceled) || c.link != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+}
+
+func TestTheHandshakeHonoursCancellation(t *testing.T) {
+	s := newServer(t)
+	s.set(func(s *fakeServer) { s.mute = true })
+	c := s.client()
+	c.Timeout = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	start := time.Now()
+	if _, err := c.Fetch(ctx, "S", "c", time.Second); !errors.Is(err, context.Canceled) || time.Since(start) > time.Second {
+		t.Fatalf("%v after %v", err, time.Since(start))
+	}
+}
+
+func TestProtocolLinesAreBounded(t *testing.T) {
+	s := newServer(t)
+	s.set(func(s *fakeServer) { s.greeting = `{"headers":true,"x":"` + strings.Repeat("x", 70<<10) + `"}` })
+	if _, err := s.client().Fetch(context.Background(), "S", "c", time.Second); err == nil {
+		t.Fatal("a greeting longer than the limit was read")
+	}
+	s = newServer(t, "long", "msg")
+	c := s.client()
+	defer c.Close()
+	if _, err := c.Fetch(context.Background(), "S", "c", time.Second); !errors.Is(err, errLinkDead) || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("long line: %v", err)
+	}
+	if _, err := c.Fetch(context.Background(), "S", "c", time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRefusedSaysWhetherToTryAgain(t *testing.T) {
+	c := newServer(t).client()
+	defer c.Close()
+	var refused *Refused
+	if _, err := c.Publish(context.Background(), "busy.subject", "a", nil); !errors.As(err, &refused) || !refused.Temporary() || refused.ErrCode != 10023 {
+		t.Fatalf("busy: %v", err)
+	}
+	if _, err := c.Publish(context.Background(), "refused.subject", "b", nil); !errors.As(err, &refused) || refused.Temporary() || refused.ErrCode != 10054 {
+		t.Fatalf("refused: %v", err)
 	}
 }

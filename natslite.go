@@ -22,6 +22,8 @@ const DefaultTimeout = 5 * time.Second
 const (
 	defaultMaxPayload = 1 << 20
 	maxPayloadCap     = 64 << 20
+	maxControlLine    = 64 << 10
+	inboxSID          = "1"
 )
 
 var errLinkDead = errors.New("natslite: connection died")
@@ -37,6 +39,7 @@ type Client struct {
 
 	link *link
 	seq  int
+	sid  int
 }
 
 // Address refuses a URL with credentials without repeating it.
@@ -47,7 +50,11 @@ func Address(url string) (string, error) {
 		return "", errors.New("natslite: the address is not nats://host:port")
 	}
 	if _, _, err := net.SplitHostPort(addr); err != nil {
-		addr = net.JoinHostPort(addr, "4222")
+		host := strings.TrimSuffix(strings.TrimPrefix(addr, "["), "]")
+		addr = net.JoinHostPort(host, "4222")
+	}
+	if host, _, err := net.SplitHostPort(addr); err != nil || host == "" {
+		return "", errors.New("natslite: the address is not nats://host:port")
 	}
 	return addr, nil
 }
@@ -75,7 +82,7 @@ func (c *Client) connected(ctx context.Context) (*link, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.link, c.seq = l, 0
+		c.link, c.seq, c.sid = l, 0, 1
 	}
 	return c.link, nil
 }
@@ -85,10 +92,11 @@ func (c *Client) request(l *link) string {
 	return l.inbox + "." + strconv.Itoa(c.seq)
 }
 
-func (c *Client) send(l *link, s string) error {
-	if err := l.write(s); err != nil {
+// A failed write may have sent part of a line, so the connection goes.
+func (c *Client) send(ctx context.Context, l *link, s string) error {
+	if err := l.write(ctx, s); err != nil {
 		c.Close()
-		return fmt.Errorf("%w: %v", errLinkDead, err)
+		return fmt.Errorf("%w: %w", errLinkDead, err)
 	}
 	return nil
 }
@@ -122,12 +130,14 @@ type link struct {
 	wmu        sync.Mutex
 	inbox      string
 	maxPayload int
+	timeout    time.Duration
 	replies    chan reply
 	dead       chan struct{}
 	err        error
 }
 
 type reply struct {
+	sid         string
 	subject     string
 	reply       string
 	status      string
@@ -160,29 +170,43 @@ func dial(ctx context.Context, c *Client) (*link, error) {
 	if err != nil {
 		return nil, fmt.Errorf("natslite: %w", err)
 	}
-	fail := func(err error) (*link, error) {
-		conn.Close()
-		return nil, err
-	}
 	deadline := time.Now().Add(c.timeout())
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	_ = conn.SetDeadline(deadline)
-	r := bufio.NewReader(conn)
-	line, err := r.ReadString('\n')
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
+	l, r, err := handshake(conn, c)
+	if !stop() || err != nil {
+		conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil {
+			err = errors.New("natslite: handshake interrupted")
+		}
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	go l.read(r)
+	return l, nil
+}
+
+func handshake(conn net.Conn, c *Client) (*link, *bufio.Reader, error) {
+	r := bufio.NewReaderSize(conn, maxControlLine)
+	line, err := readLine(r)
 	if err != nil || !strings.HasPrefix(line, "INFO ") {
-		return fail(fmt.Errorf("natslite: %s did not greet as NATS", c.Addr))
+		return nil, nil, fmt.Errorf("natslite: %s did not greet as NATS", c.Addr)
 	}
 	var in info
 	if err := json.Unmarshal([]byte(strings.TrimSpace(line[5:])), &in); err != nil {
-		return fail(fmt.Errorf("natslite: unreadable greeting: %w", err))
+		return nil, nil, fmt.Errorf("natslite: unreadable greeting: %w", err)
 	}
 	if in.TLSRequired {
-		return fail(errors.New("natslite: the server requires TLS, which this client does not speak"))
+		return nil, nil, errors.New("natslite: the server requires TLS, which this client does not speak")
 	}
 	if !in.Headers {
-		return fail(errors.New("natslite: the server does not support headers"))
+		return nil, nil, errors.New("natslite: the server does not support headers")
 	}
 	limit := in.MaxPayload
 	if limit <= 0 {
@@ -191,27 +215,35 @@ func dial(ctx context.Context, c *Client) (*link, error) {
 	limit = min(limit, maxPayloadCap)
 	hello, _ := json.Marshal(connect{Headers: true, NoResponders: true, Protocol: 1, Lang: "go", Name: c.Name, User: c.User, Pass: c.Password})
 	if _, err := conn.Write([]byte("CONNECT " + string(hello) + "\r\nPING\r\n")); err != nil {
-		return fail(fmt.Errorf("natslite: %w", err))
+		return nil, nil, fmt.Errorf("natslite: %w", err)
 	}
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readLine(r)
 		if err != nil {
-			return fail(fmt.Errorf("natslite: %w", err))
+			return nil, nil, fmt.Errorf("natslite: %w", err)
 		}
 		if strings.HasPrefix(line, "-ERR") {
-			return fail(fmt.Errorf("natslite: refused: %s", strings.TrimSpace(line[4:])))
+			return nil, nil, fmt.Errorf("natslite: refused: %s", strings.TrimSpace(line[4:]))
 		}
 		if strings.HasPrefix(line, "PONG") {
 			break
 		}
 	}
-	l := &link{conn: conn, inbox: "_INBOX." + NewID(), maxPayload: limit, replies: make(chan reply, 16), dead: make(chan struct{})}
-	if _, err := conn.Write([]byte("SUB " + l.inbox + ".* 1\r\n")); err != nil {
-		return fail(fmt.Errorf("natslite: %w", err))
+	l := &link{conn: conn, inbox: "_INBOX." + NewID(), maxPayload: limit, timeout: c.timeout(), replies: make(chan reply, 16), dead: make(chan struct{})}
+	if _, err := conn.Write([]byte("SUB " + l.inbox + ".* " + inboxSID + "\r\n")); err != nil {
+		return nil, nil, fmt.Errorf("natslite: %w", err)
 	}
-	_ = conn.SetDeadline(time.Time{})
-	go l.read(r)
-	return l, nil
+	return l, r, nil
+}
+
+// readLine refuses a line longer than the buffer: a broken server must not
+// make the client hold an unbounded line.
+func readLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return "", errors.New("protocol line too long")
+	}
+	return string(line), err
 }
 
 func (l *link) close() {
@@ -219,20 +251,36 @@ func (l *link) close() {
 	<-l.dead
 }
 
-func (l *link) write(s string) error {
+func (l *link) write(ctx context.Context, s string) error {
 	l.wmu.Lock()
 	defer l.wmu.Unlock()
-	_ = l.conn.SetWriteDeadline(time.Now().Add(DefaultTimeout))
+	deadline := time.Now().Add(l.timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = l.conn.SetWriteDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = l.conn.SetWriteDeadline(time.Unix(1, 0)) })
 	_, err := io.WriteString(l.conn, s)
+	stop()
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+		return context.DeadlineExceeded
+	}
 	return err
 }
 
 func (l *link) read(r *bufio.Reader) {
 	defer close(l.dead)
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readLine(r)
 		if err != nil {
 			l.err = fmt.Errorf("connection lost: %w", err)
+			l.conn.Close()
 			return
 		}
 		f := strings.Fields(line)
@@ -241,7 +289,7 @@ func (l *link) read(r *bufio.Reader) {
 		}
 		switch f[0] {
 		case "PING":
-			if err := l.write("PONG\r\n"); err != nil {
+			if err := l.write(context.Background(), "PONG\r\n"); err != nil {
 				l.err = err
 				return
 			}
@@ -252,6 +300,7 @@ func (l *link) read(r *bufio.Reader) {
 			rp, err := message(f, r, l.maxPayload)
 			if err != nil {
 				l.err = err
+				l.conn.Close()
 				return
 			}
 			select {
@@ -289,7 +338,7 @@ func message(f []string, r *bufio.Reader, limit int) (reply, error) {
 	if _, err := io.ReadFull(r, body); err != nil {
 		return reply{}, fmt.Errorf("connection lost: %w", err)
 	}
-	rp := reply{subject: f[1], data: body[hsize:total]}
+	rp := reply{subject: f[1], sid: f[2], data: body[hsize:total]}
 	if len(f) == n+1 {
 		rp.reply = f[3]
 	}
