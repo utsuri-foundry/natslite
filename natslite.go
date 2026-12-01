@@ -131,6 +131,7 @@ type link struct {
 	inbox      string
 	maxPayload int
 	timeout    time.Duration
+	password   string
 	replies    chan reply
 	dead       chan struct{}
 	err        error
@@ -165,6 +166,9 @@ type connect struct {
 }
 
 func dial(ctx context.Context, c *Client) (*link, error) {
+	if host, _, err := net.SplitHostPort(c.Addr); err != nil || host == "" || strings.ContainsAny(c.Addr, "@/ \t\r\n") {
+		return nil, errors.New("natslite: Addr is not host:port")
+	}
 	d := net.Dialer{Timeout: c.timeout()}
 	conn, err := d.DialContext(ctx, "tcp", c.Addr)
 	if err != nil {
@@ -223,13 +227,13 @@ func handshake(conn net.Conn, c *Client) (*link, *bufio.Reader, error) {
 			return nil, nil, fmt.Errorf("natslite: %w", err)
 		}
 		if strings.HasPrefix(line, "-ERR") {
-			return nil, nil, fmt.Errorf("natslite: refused: %s", strings.TrimSpace(line[4:]))
+			return nil, nil, fmt.Errorf("natslite: refused: %s", serverText(line[4:], c.Password))
 		}
 		if strings.HasPrefix(line, "PONG") {
 			break
 		}
 	}
-	l := &link{conn: conn, inbox: "_INBOX." + NewID(), maxPayload: limit, timeout: c.timeout(), wmu: make(chan struct{}, 1), replies: make(chan reply, 16), dead: make(chan struct{})}
+	l := &link{conn: conn, inbox: "_INBOX." + NewID(), maxPayload: limit, timeout: c.timeout(), password: c.Password, wmu: make(chan struct{}, 1), replies: make(chan reply, 16), dead: make(chan struct{})}
 	if _, err := conn.Write([]byte("SUB " + l.inbox + ".* " + inboxSID + "\r\n")); err != nil {
 		return nil, nil, fmt.Errorf("natslite: %w", err)
 	}
@@ -258,14 +262,25 @@ func (l *link) write(ctx context.Context, s string) error {
 		return ctxErr(ctx)
 	}
 	defer func() { <-l.wmu }()
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
 	deadline := time.Now().Add(l.timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
 	_ = l.conn.SetWriteDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() { _ = l.conn.SetWriteDeadline(time.Unix(1, 0)) })
+	fired := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(fired)
+		_ = l.conn.SetWriteDeadline(time.Unix(1, 0))
+	})
 	_, err := io.WriteString(l.conn, s)
-	stop()
+	if !stop() {
+		// A callback already running would otherwise move the next writer's
+		// deadline once the lock is released.
+		<-fired
+	}
 	if err == nil {
 		return nil
 	}
@@ -307,7 +322,7 @@ func (l *link) read(r *bufio.Reader) {
 				return
 			}
 		case "-ERR":
-			l.err = fmt.Errorf("server error: %s", strings.TrimSpace(strings.TrimPrefix(line, "-ERR")))
+			l.err = fmt.Errorf("server error: %s", serverText(strings.TrimPrefix(line, "-ERR"), l.password))
 			return
 		case "MSG", "HMSG":
 			rp, err := message(f, r, l.maxPayload)
@@ -413,4 +428,25 @@ func validSubject(s string) bool {
 		}
 	}
 	return true
+}
+
+// serverText is what an error may repeat of the server's words: printable
+// ASCII, short, and never the password, which a broken server could echo.
+func serverText(s, password string) string {
+	printable := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if r < ' ' || r > '~' {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	s = printable(strings.TrimSpace(s))
+	if p := printable(password); p != "" {
+		s = strings.ReplaceAll(s, p, "[redacted]")
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
 }
