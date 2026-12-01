@@ -1,6 +1,4 @@
-// Package natslite is a small NATS client for services that publish to
-// JetStream and read it through durable pull consumers, with only the
-// standard library.
+// Package natslite is a small NATS client for JetStream pull consumers.
 package natslite
 
 import (
@@ -19,7 +17,6 @@ import (
 	"time"
 )
 
-// DefaultTimeout is a Client's Timeout when it sets none.
 const DefaultTimeout = 5 * time.Second
 
 const (
@@ -29,24 +26,20 @@ const (
 
 var errLinkDead = errors.New("natslite: connection died")
 
-// Client is one connection to a NATS server, made on first use and again
-// after a failure. It serves one goroutine at a time.
+// Client serves one goroutine at a time.
 type Client struct {
 	// Addr is host:port, as Address returns it.
-	Addr string
-	// Name shows in the server's monitoring.
+	Addr     string
 	Name     string
 	User     string
 	Password string
-	// Timeout bounds connecting and each answer beyond the caller's own wait.
-	Timeout time.Duration
+	Timeout  time.Duration
 
 	link *link
 	seq  int
 }
 
-// Address returns host:port of the first URL of a NATS URL list, the port
-// 4222 by default. It refuses a URL with credentials without repeating it.
+// Address refuses a URL with credentials without repeating it.
 func Address(url string) (string, error) {
 	first, _, _ := strings.Cut(strings.TrimSpace(url), ",")
 	addr := strings.TrimPrefix(first, "nats://")
@@ -59,7 +52,6 @@ func Address(url string) (string, error) {
 	return addr, nil
 }
 
-// Close drops the connection; the next call makes a new one.
 func (c *Client) Close() {
 	if c.link != nil {
 		c.link.close()
@@ -326,7 +318,6 @@ func parseHeader(h string) (status, description string, header map[string]string
 	return status, description, header
 }
 
-// NewID returns a random message id.
 func NewID() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)

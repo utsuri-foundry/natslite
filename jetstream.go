@@ -10,17 +10,14 @@ import (
 	"time"
 )
 
-// ErrNoStream is returned by Publish when no stream stores the subject.
 var ErrNoStream = errors.New("natslite: no stream stores this subject")
 
-// ErrNoMessage is returned by Fetch when nothing came within the wait.
 var ErrNoMessage = errors.New("natslite: no message")
 
-// ErrNoConsumer is returned by Fetch when the stream or consumer does not
-// exist, or JetStream is unavailable.
+// ErrNoConsumer also means JetStream is unavailable.
 var ErrNoConsumer = errors.New("natslite: no such stream or consumer")
 
-// Refused is the stream turning a published message down for good.
+// Refused is final: sending the message again gets the same answer.
 type Refused struct {
 	Code        int
 	Description string
@@ -30,8 +27,6 @@ func (r *Refused) Error() string {
 	return fmt.Sprintf("natslite: stream refused: %d %s", r.Code, r.Description)
 }
 
-// StatusError is any other status a consumer answers a fetch with, such as
-// 409 Consumer Deleted.
 type StatusError struct {
 	Code        string
 	Description string
@@ -41,15 +36,13 @@ func (s *StatusError) Error() string {
 	return fmt.Sprintf("natslite: consumer answered %s %s", s.Code, s.Description)
 }
 
-// Ack is the stream's confirmation of a publish.
 type Ack struct {
 	Stream string `json:"stream"`
 	Seq    uint64 `json:"seq"`
-	// Duplicate says the stream already held this id and stored nothing.
+	// Duplicate: the stream already held this id and stored nothing.
 	Duplicate bool `json:"duplicate"`
 }
 
-// Message is one message delivered by a consumer.
 type Message struct {
 	Subject string
 	Data    []byte
@@ -58,15 +51,13 @@ type Message struct {
 	ack    string
 }
 
-// Meta is a message's delivery details.
 type Meta struct {
 	Stream   string
 	Consumer string
 	// Delivered is 1 on the first delivery.
 	Delivered uint64
 	StreamSeq uint64
-	// Pending counts the messages after this one not yet delivered.
-	Pending uint64
+	Pending   uint64
 }
 
 // Meta returns false for an acknowledgement subject of an unknown shape.
@@ -95,10 +86,8 @@ func (m Message) Meta() (Meta, bool) {
 	return Meta{Stream: t[0], Consumer: t[1], Delivered: n[0], StreamSeq: n[1], Pending: n[2]}, true
 }
 
-// Publish sends data to subject and waits for the stream to store it. A
-// non-empty id is sent as Nats-Msg-Id. On a connection that died since the
-// last call it dials and sends once more, so without an id a message may be
-// stored twice.
+// Publish retries once on a connection that died since the last call:
+// without an id (Nats-Msg-Id) a message may then be stored twice.
 func (c *Client) Publish(ctx context.Context, subject, id string, data []byte) (Ack, error) {
 	if !validSubject(subject) {
 		return Ack{}, errors.New("natslite: invalid subject")
@@ -162,7 +151,6 @@ func confirmation(r reply) (Ack, error) {
 	return a.Ack, nil
 }
 
-// Fetch waits up to wait for the next message of a durable pull consumer.
 func (c *Client) Fetch(ctx context.Context, stream, consumer string, wait time.Duration) (Message, error) {
 	if !token(stream) || !token(consumer) {
 		return Message{}, errors.New("natslite: invalid stream or consumer name")
@@ -203,10 +191,8 @@ func (c *Client) Fetch(ctx context.Context, stream, consumer string, wait time.D
 	}
 }
 
-// Ack tells the stream the message is handled.
 func (c *Client) Ack(ctx context.Context, m Message) error { return c.answer(ctx, m, "+ACK") }
 
-// Nak asks for the message again after delay, at once when it is zero.
 func (c *Client) Nak(ctx context.Context, m Message, delay time.Duration) error {
 	if delay <= 0 {
 		return c.answer(ctx, m, "-NAK")
@@ -214,12 +200,10 @@ func (c *Client) Nak(ctx context.Context, m Message, delay time.Duration) error 
 	return c.answer(ctx, m, fmt.Sprintf(`-NAK {"delay":%d}`, delay.Nanoseconds()))
 }
 
-// InProgress restarts the message's acknowledgement wait.
 func (c *Client) InProgress(ctx context.Context, m Message) error {
 	return c.answer(ctx, m, "+WPI")
 }
 
-// Term tells the stream never to deliver the message again.
 func (c *Client) Term(ctx context.Context, m Message) error { return c.answer(ctx, m, "+TERM") }
 
 // The server does not confirm an answer: a lost one means the message comes
