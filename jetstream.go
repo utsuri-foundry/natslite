@@ -201,14 +201,16 @@ func (c *Client) Fetch(ctx context.Context, stream, consumer string, wait time.D
 	}
 }
 
-// unsubscribe outlives a cancelled fetch, within the client's timeout.
+// A fetch the caller abandoned drops the connection rather than wait to
+// unsubscribe: nothing of it is left to deliver, and the caller is not held.
 func (c *Client) unsubscribe(ctx context.Context, sid string) {
-	if c.link == nil {
+	if ctxErr(ctx) != nil {
+		c.Close()
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.timeout())
-	defer cancel()
-	_ = c.send(ctx, c.link, "UNSUB "+sid+"\r\n")
+	if c.link != nil {
+		_ = c.send(ctx, c.link, "UNSUB "+sid+"\r\n")
+	}
 }
 
 func (c *Client) Ack(ctx context.Context, m Message) error { return c.answer(ctx, m, "+ACK") }

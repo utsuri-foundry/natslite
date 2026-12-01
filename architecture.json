@@ -71,6 +71,8 @@
   ],
   "requiredDocuments": [
     "README.md",
+    "CONTRIBUTING.md",
+    "docs/guide.md",
     "LICENSE",
     "architecture-exceptions.json"
   ]
