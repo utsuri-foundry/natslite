@@ -70,10 +70,8 @@
     "utils"
   ],
   "requiredDocuments": [
-    "AGENTS.md",
     "README.md",
-    "architecture-exceptions.json",
-    "docs/architecture/README.md",
-    "docs/architecture/decisions/README.md"
+    "LICENSE",
+    "architecture-exceptions.json"
   ]
 }
