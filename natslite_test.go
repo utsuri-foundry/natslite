@@ -444,7 +444,7 @@ func TestFetchRefusesBadNames(t *testing.T) {
 	}
 }
 
-func TestACancelledFetchKeepsTheConnection(t *testing.T) {
+func TestAnAbandonedFetchDropsTheConnection(t *testing.T) {
 	s := newServer(t, "silent", "msg")
 	c := s.client()
 	defer c.Close()
@@ -456,7 +456,7 @@ func TestACancelledFetchKeepsTheConnection(t *testing.T) {
 	if _, err := c.Fetch(context.Background(), "S", "c", time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if n := s.count(); n != 1 {
+	if n := s.count(); n != 2 {
 		t.Fatalf("connected %d times", n)
 	}
 }
@@ -550,7 +550,7 @@ func TestAnAbandonedPullNeverFeedsAnother(t *testing.T) {
 			s.mu.Lock()
 			unsubs := strings.Join(s.unsubs, ",")
 			s.mu.Unlock()
-			if unsubs == "2,3" {
+			if unsubs == "2" {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -569,7 +569,7 @@ func blocked(t *testing.T) *Client {
 	t.Cleanup(func() { b.Close() })
 	dead := make(chan struct{})
 	close(dead)
-	return &Client{Timeout: time.Minute, link: &link{conn: a, timeout: time.Minute, dead: dead, replies: make(chan reply)}}
+	return &Client{Timeout: time.Minute, link: &link{conn: a, timeout: time.Minute, wmu: make(chan struct{}, 1), dead: dead, replies: make(chan reply)}}
 }
 
 func TestWritesHonourTheCallersContext(t *testing.T) {
@@ -628,5 +628,70 @@ func TestRefusedSaysWhetherToTryAgain(t *testing.T) {
 	}
 	if _, err := c.Publish(context.Background(), "refused.subject", "b", nil); !errors.As(err, &refused) || refused.Temporary() || refused.ErrCode != 10054 {
 		t.Fatalf("refused: %v", err)
+	}
+}
+
+// piped is a connected client whose server end is the returned conn, read
+// only when the test reads it.
+func piped(t *testing.T) (*Client, net.Conn) {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { b.Close() })
+	l := &link{conn: a, inbox: "_INBOX.test", maxPayload: defaultMaxPayload, timeout: time.Minute, wmu: make(chan struct{}, 1), replies: make(chan reply, 16), dead: make(chan struct{})}
+	go l.read(bufio.NewReaderSize(a, maxControlLine))
+	c := &Client{Timeout: time.Minute, link: l, sid: 1}
+	t.Cleanup(c.Close)
+	return c, b
+}
+
+func TestAnAbandonedFetchReturnsAtOnceOnABlockedSocket(t *testing.T) {
+	c, server := piped(t)
+	r := bufio.NewReader(server)
+	go func() {
+		// The SUB and the pull request, then nobody reads again.
+		for range 3 {
+			if _, err := r.ReadString('\n'); err != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := c.Fetch(ctx, "S", "c", time.Minute); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 500*time.Millisecond || c.link != nil {
+		t.Fatalf("%v after %v", err, time.Since(start))
+	}
+}
+
+func TestABlockedPongDoesNotHoldAnAnswer(t *testing.T) {
+	c, server := piped(t)
+	go fmt.Fprint(server, "PING\r\n") // the reader's PONG then blocks: nobody reads it
+	deadline := time.Now().Add(time.Second)
+	for len(c.link.wmu) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the reader never took the write lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := c.Ack(ctx, Message{ack: "$JS.ACK.S.c.1.1.1.1.0"}); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("%v after %v", err, time.Since(start))
+	}
+}
+
+func TestAHandshakeDeadlineIsReportedAsSuch(t *testing.T) {
+	s := newServer(t)
+	s.set(func(s *fakeServer) { s.mute = true })
+	for range 20 {
+		c := s.client()
+		c.Timeout = time.Minute
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		_, err := c.Fetch(ctx, "S", "c", time.Second)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v", err)
+		}
 	}
 }

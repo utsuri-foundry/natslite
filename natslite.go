@@ -13,7 +13,6 @@ import (
 	"net"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -126,8 +125,9 @@ func (c *Client) await(ctx context.Context, l *link, want func(reply) bool, time
 
 // The reader goroutine owns err until it closes dead.
 type link struct {
-	conn       net.Conn
-	wmu        sync.Mutex
+	conn net.Conn
+	// wmu is a lock a writer can stop waiting for when its context ends.
+	wmu        chan struct{}
 	inbox      string
 	maxPayload int
 	timeout    time.Duration
@@ -179,8 +179,8 @@ func dial(ctx context.Context, c *Client) (*link, error) {
 	l, r, err := handshake(conn, c)
 	if !stop() || err != nil {
 		conn.Close()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if err := ctxErr(ctx); err != nil {
+			return nil, err
 		}
 		if err == nil {
 			err = errors.New("natslite: handshake interrupted")
@@ -229,7 +229,7 @@ func handshake(conn net.Conn, c *Client) (*link, *bufio.Reader, error) {
 			break
 		}
 	}
-	l := &link{conn: conn, inbox: "_INBOX." + NewID(), maxPayload: limit, timeout: c.timeout(), replies: make(chan reply, 16), dead: make(chan struct{})}
+	l := &link{conn: conn, inbox: "_INBOX." + NewID(), maxPayload: limit, timeout: c.timeout(), wmu: make(chan struct{}, 1), replies: make(chan reply, 16), dead: make(chan struct{})}
 	if _, err := conn.Write([]byte("SUB " + l.inbox + ".* " + inboxSID + "\r\n")); err != nil {
 		return nil, nil, fmt.Errorf("natslite: %w", err)
 	}
@@ -252,8 +252,12 @@ func (l *link) close() {
 }
 
 func (l *link) write(ctx context.Context, s string) error {
-	l.wmu.Lock()
-	defer l.wmu.Unlock()
+	select {
+	case l.wmu <- struct{}{}:
+	case <-ctx.Done():
+		return ctxErr(ctx)
+	}
+	defer func() { <-l.wmu }()
 	deadline := time.Now().Add(l.timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -265,13 +269,22 @@ func (l *link) write(ctx context.Context, s string) error {
 	if err == nil {
 		return nil
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if cerr := ctxErr(ctx); cerr != nil {
+		return cerr
+	}
+	return err
+}
+
+// ctxErr also reports a deadline that passed: the socket deadline set from
+// it can fire a moment before the context says so.
+func ctxErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
 		return context.DeadlineExceeded
 	}
-	return err
+	return nil
 }
 
 func (l *link) read(r *bufio.Reader) {
