@@ -156,7 +156,7 @@ func (s *fakeServer) serve(c net.Conn) {
 		case "CONNECT":
 			s.set(func(s *fakeServer) { s.connects = append(s.connects, strings.TrimSpace(line[8:])) })
 			if refuse {
-				out("-ERR 'Authorization Violation'\r\n")
+				out("-ERR 'Authorization Violation for secret\x07-pw'\r\n")
 				return
 			}
 		case "PING":
@@ -242,6 +242,8 @@ func (s *fakeServer) serve(c net.Conn) {
 				out("MSG company.x 9 $JS.ACK.S.c.1.8.4.1.0 2000000\r\n")
 			case "long":
 				out("INFO {\"x\":\"%s\"}\r\n", strings.Repeat("x", 70<<10))
+			case "echo":
+				out("-ERR 'unknown secret-pw'\r\n")
 			case "silent":
 			case "drop":
 				return
@@ -692,6 +694,40 @@ func TestAHandshakeDeadlineIsReportedAsSuch(t *testing.T) {
 		cancel()
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v", err)
+		}
+	}
+}
+
+func TestErrorsNeverCarryThePassword(t *testing.T) {
+	ctx := context.Background()
+	c := &Client{Addr: "u:secret-pw@127.0.0.1:1", Password: "secret-pw"}
+	if _, err := c.Publish(ctx, "a.b", "id", nil); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("Addr: %v", err)
+	}
+	s := newServer(t)
+	s.set(func(s *fakeServer) { s.refuse = true })
+	if _, err := s.client().Publish(ctx, "a.b", "id", nil); err == nil || !strings.Contains(err.Error(), "Authorization Violation for [redacted]") {
+		t.Fatalf("refusal: %v", err)
+	}
+	s = newServer(t, "echo")
+	c = s.client()
+	defer c.Close()
+	if _, err := c.Fetch(ctx, "S", "c", time.Second); err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "unknown [redacted]") {
+		t.Fatalf("server error: %v", err)
+	}
+}
+
+func TestACancelledWriteNeverMovesTheNextDeadline(t *testing.T) {
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	go func() { _, _ = io.Copy(io.Discard, b) }()
+	l := &link{conn: a, timeout: time.Minute, wmu: make(chan struct{}, 1)}
+	for i := range 2000 {
+		ctx, cancel := context.WithCancel(context.Background())
+		go cancel()
+		_ = l.write(ctx, "PING\r\n")
+		if err := l.write(context.Background(), "PING\r\n"); err != nil {
+			t.Fatalf("write %d after a cancelled one: %v", i, err)
 		}
 	}
 }

@@ -25,6 +25,12 @@ twice.
 
 ## Fetching and answering
 
+The consumer must acknowledge explicitly (`ack_policy: explicit`), which is
+what every guarantee below assumes: with `all`, acknowledging one message
+also acknowledges the ones delivered before it, perhaps to another worker;
+with `none`, delivery itself counts as acknowledgement and nothing comes
+again.
+
 `Fetch` asks a durable pull consumer for its next message and waits up to the
 given time. Each fetch has its own subscription. A message must be answered:
 `Ack` (handled), `Nak` (give it back, after an optional delay), `InProgress`
@@ -60,7 +66,10 @@ Inspect them with `errors.Is` and `errors.As`:
 | `*StatusError` | The consumer answered a fetch with another status, such as 409 Consumer Deleted. |
 | `context.Canceled`, `context.DeadlineExceeded` | The caller's context ended first. |
 
-Errors never repeat a password or a URL that may hold one.
+Errors never repeat the password. `Addr` must be `host:port` and is refused,
+without being repeated, before anything is dialled; what an error quotes of
+the server is printable text, at most 200 characters, with the password
+redacted in case a broken server echoes it.
 
 ## Limits
 
