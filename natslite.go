@@ -1,12 +1,6 @@
-// Package natslite is a small NATS client for services that use JetStream
-// through durable pull consumers. It connects with a user and password,
-// publishes a message with an id and waits for the stream to store it, and
-// fetches the next message of a durable consumer and acknowledges it. It
-// speaks only that part of the NATS protocol, with the standard library.
-//
-// A Client holds one connection, made on first use and again after a
-// failure, and serves one goroutine at a time: a process that publishes and
-// fetches at once uses two clients.
+// Package natslite is a small NATS client for services that publish to
+// JetStream and read it through durable pull consumers, with only the
+// standard library.
 package natslite
 
 import (
@@ -25,40 +19,34 @@ import (
 	"time"
 )
 
-// Defaults of a Client.
+// DefaultTimeout is a Client's Timeout when it sets none.
+const DefaultTimeout = 5 * time.Second
+
 const (
-	// DefaultTimeout bounds connecting and each answer the client waits for
-	// beyond what the caller asked to wait.
-	DefaultTimeout = 5 * time.Second
-	// defaultMaxPayload is the server's limit when its greeting names none.
 	defaultMaxPayload = 1 << 20
-	// maxPayloadCap bounds what the client accepts whatever the server says.
-	maxPayloadCap = 64 << 20
+	maxPayloadCap     = 64 << 20
 )
 
-// errLinkDead wraps the reason a connection died while a request waited.
 var errLinkDead = errors.New("natslite: connection died")
 
-// Client is one connection to a NATS server.
+// Client is one connection to a NATS server, made on first use and again
+// after a failure. It serves one goroutine at a time.
 type Client struct {
 	// Addr is host:port, as Address returns it.
 	Addr string
-	// Name tells the server who connects; it shows in its monitoring.
+	// Name shows in the server's monitoring.
 	Name     string
 	User     string
 	Password string
-	// Timeout bounds connecting and each answer beyond the caller's own
-	// wait; DefaultTimeout when zero.
+	// Timeout bounds connecting and each answer beyond the caller's own wait.
 	Timeout time.Duration
 
 	link *link
 	seq  int
 }
 
-// Address returns host:port of a NATS URL: nats://host:port, or host:port,
-// the first of a comma-separated list. The port defaults to 4222. A URL
-// carrying credentials or a path is refused, and the refusal does not repeat
-// the URL, which may hold a password.
+// Address returns host:port of the first URL of a NATS URL list, the port
+// 4222 by default. It refuses a URL with credentials without repeating it.
 func Address(url string) (string, error) {
 	first, _, _ := strings.Cut(strings.TrimSpace(url), ",")
 	addr := strings.TrimPrefix(first, "nats://")
@@ -71,8 +59,7 @@ func Address(url string) (string, error) {
 	return addr, nil
 }
 
-// Close drops the connection and waits for its reader to stop; the next
-// call makes a new one.
+// Close drops the connection; the next call makes a new one.
 func (c *Client) Close() {
 	if c.link != nil {
 		c.link.close()
@@ -101,13 +88,11 @@ func (c *Client) connected(ctx context.Context) (*link, error) {
 	return c.link, nil
 }
 
-// request returns a fresh reply subject under the connection's inbox.
 func (c *Client) request(l *link) string {
 	c.seq++
 	return l.inbox + "." + strconv.Itoa(c.seq)
 }
 
-// send writes s on the connection; a failed write drops it.
 func (c *Client) send(l *link, s string) error {
 	if err := l.write(s); err != nil {
 		c.Close()
@@ -116,9 +101,8 @@ func (c *Client) send(l *link, s string) error {
 	return nil
 }
 
-// await returns the first reply want accepts, dropping the others (late
-// answers to earlier requests). The connection is dropped when it dies or
-// nothing comes in time; a cancelled context leaves it open.
+// await drops the connection when nothing comes in time, but not when ctx
+// ends: the caller's deadline says nothing about the connection.
 func (c *Client) await(ctx context.Context, l *link, want func(reply) bool, timeout time.Duration) (reply, error) {
 	wait := time.NewTimer(timeout)
 	defer wait.Stop()
@@ -140,8 +124,7 @@ func (c *Client) await(ctx context.Context, l *link, want func(reply) bool, time
 	}
 }
 
-// link is one connection. Its reader goroutine owns err until dead is
-// closed, and stops when the connection is closed.
+// The reader goroutine owns err until it closes dead.
 type link struct {
 	conn       net.Conn
 	wmu        sync.Mutex
@@ -152,9 +135,6 @@ type link struct {
 	err        error
 }
 
-// reply is a message delivered to the inbox: an answer to a request (a
-// publish confirmation or a consumer's status) or a consumer's message,
-// whose reply is its acknowledgement subject.
 type reply struct {
 	subject     string
 	reply       string
@@ -227,7 +207,6 @@ func dial(ctx context.Context, c *Client) (*link, error) {
 			return fail(fmt.Errorf("natslite: %w", err))
 		}
 		if strings.HasPrefix(line, "-ERR") {
-			// The server's words only: the credentials are never repeated.
 			return fail(fmt.Errorf("natslite: refused: %s", strings.TrimSpace(line[4:])))
 		}
 		if strings.HasPrefix(line, "PONG") {
@@ -256,8 +235,6 @@ func (l *link) write(s string) error {
 	return err
 }
 
-// read answers pings and hands replies over until the connection fails or
-// is closed.
 func (l *link) read(r *bufio.Reader) {
 	defer close(l.dead)
 	for {
@@ -288,15 +265,15 @@ func (l *link) read(r *bufio.Reader) {
 			select {
 			case l.replies <- rp:
 			default:
-				// Nobody waits for it any more. A consumer's message left
-				// here is delivered again once its acknowledgement wait ends.
+				// A consumer's message dropped here comes again after its
+				// acknowledgement wait.
 			}
 		}
 	}
 }
 
-// message reads the rest of MSG <subject> <sid> [reply] <size> or
-// HMSG <subject> <sid> [reply] <header size> <total size>: the payload.
+// MSG <subject> <sid> [reply] <size>
+// HMSG <subject> <sid> [reply] <header size> <total size>
 func message(f []string, r *bufio.Reader, limit int) (reply, error) {
 	withHeader := f[0] == "HMSG"
 	n := 4
@@ -330,8 +307,6 @@ func message(f []string, r *bufio.Reader, limit int) (reply, error) {
 	return rp, nil
 }
 
-// parseHeader reads NATS/1.0 [status [description]] and the header lines
-// after it. A name given twice keeps its first value.
 func parseHeader(h string) (status, description string, header map[string]string) {
 	lines := strings.Split(h, "\r\n")
 	if s := strings.Fields(lines[0]); len(s) > 1 {
@@ -351,16 +326,13 @@ func parseHeader(h string) (status, description string, header map[string]string
 	return status, description, header
 }
 
-// NewID returns a fresh random id of 32 hexadecimal digits, for a message id
-// when the caller has no natural one.
+// NewID returns a random message id.
 func NewID() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
-// token reports whether s is one subject token of letters, digits, - and _,
-// as stream and consumer names are.
 func token(s string) bool {
 	if s == "" {
 		return false
@@ -373,9 +345,6 @@ func token(s string) bool {
 	return true
 }
 
-// validSubject reports whether s is a subject a message may be published on:
-// dot-separated non-empty tokens of printable characters other than space,
-// without wildcards.
 func validSubject(s string) bool {
 	if s == "" {
 		return false

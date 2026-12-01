@@ -57,12 +57,13 @@ Checked against nats-server 2.14.
 
 ## Development
 
-Go 1.22 or later:
+Go 1.24 or later to use it. To work on it:
 
 ```sh
-gofmt -l .
-go vet ./...
-go test -race ./...
+nix develop    # the pinned Go toolchain
+make check     # gofmt check, go vet, go test, go build
+make verify    # check + archcheck + race + modules
+make security  # govulncheck (network lane)
 ```
 
 ## Versions

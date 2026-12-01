@@ -13,16 +13,14 @@ import (
 // ErrNoStream is returned by Publish when no stream stores the subject.
 var ErrNoStream = errors.New("natslite: no stream stores this subject")
 
-// ErrNoMessage is returned by Fetch when the consumer had nothing within the
-// wait.
+// ErrNoMessage is returned by Fetch when nothing came within the wait.
 var ErrNoMessage = errors.New("natslite: no message")
 
-// ErrNoConsumer is returned by Fetch when nothing answers for the consumer:
-// the stream or its consumer does not exist, or JetStream is away.
+// ErrNoConsumer is returned by Fetch when the stream or consumer does not
+// exist, or JetStream is unavailable.
 var ErrNoConsumer = errors.New("natslite: no such stream or consumer")
 
-// Refused is the stream turning a published message down (too large, a
-// wrong expected stream): sending it again gets the same answer.
+// Refused is the stream turning a published message down for good.
 type Refused struct {
 	Code        int
 	Description string
@@ -32,9 +30,8 @@ func (r *Refused) Error() string {
 	return fmt.Sprintf("natslite: stream refused: %d %s", r.Code, r.Description)
 }
 
-// StatusError is a consumer answering a fetch with a status other than "no
-// message", such as 409 when the consumer was deleted or has too many
-// waiting requests.
+// StatusError is any other status a consumer answers a fetch with, such as
+// 409 Consumer Deleted.
 type StatusError struct {
 	Code        string
 	Description string
@@ -48,39 +45,34 @@ func (s *StatusError) Error() string {
 type Ack struct {
 	Stream string `json:"stream"`
 	Seq    uint64 `json:"seq"`
-	// Duplicate says the stream already held a message with this id within
-	// its duplicate window, and stored nothing.
+	// Duplicate says the stream already held this id and stored nothing.
 	Duplicate bool `json:"duplicate"`
 }
 
-// Message is one message of a stream, delivered to a consumer.
+// Message is one message delivered by a consumer.
 type Message struct {
-	// Subject is the subject the message was published on.
 	Subject string
 	Data    []byte
-	// Header holds the message's headers, such as Nats-Msg-Id.
+	// Header keeps the first value of each name.
 	Header map[string]string
 	ack    string
 }
 
-// Meta is what the acknowledgement subject of a message says about it.
+// Meta is a message's delivery details.
 type Meta struct {
 	Stream   string
 	Consumer string
-	// Delivered counts the deliveries of this message, 1 the first time.
+	// Delivered is 1 on the first delivery.
 	Delivered uint64
-	// StreamSeq is the message's sequence in the stream.
 	StreamSeq uint64
-	// Pending counts the messages still waiting for the consumer after it.
+	// Pending counts the messages after this one not yet delivered.
 	Pending uint64
 }
 
-// Meta returns the message's delivery details, or false when its
-// acknowledgement subject has a shape this client does not know.
+// Meta returns false for an acknowledgement subject of an unknown shape.
 func (m Message) Meta() (Meta, bool) {
 	t := strings.Split(m.ack, ".")
-	// $JS.ACK.<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<time>.<pending>,
-	// or with domain and account hash before the stream and a token after.
+	// $JS.ACK.[<domain>.<account>.]<stream>.<consumer>.<delivered>.<sseq>.<cseq>.<time>.<pending>[.<token>]
 	if len(t) < 2 || t[0] != "$JS" || t[1] != "ACK" {
 		return Meta{}, false
 	}
@@ -103,14 +95,10 @@ func (m Message) Meta() (Meta, bool) {
 	return Meta{Stream: t[0], Consumer: t[1], Delivered: n[0], StreamSeq: n[1], Pending: n[2]}, true
 }
 
-// Publish sends data to subject and returns the stream's confirmation. A
-// non-empty id goes in the Nats-Msg-Id header, so the stream stores the
-// message once however often it is sent within its duplicate window.
-//
-// A connection kept open between calls may have died unnoticed (the network
-// dropped it, the server restarted): when the write fails or the connection
-// dies before the answer, the client dials once more and sends again. Do
-// that with an id, or a message may be stored twice.
+// Publish sends data to subject and waits for the stream to store it. A
+// non-empty id is sent as Nats-Msg-Id. On a connection that died since the
+// last call it dials and sends once more, so without an id a message may be
+// stored twice.
 func (c *Client) Publish(ctx context.Context, subject, id string, data []byte) (Ack, error) {
 	if !validSubject(subject) {
 		return Ack{}, errors.New("natslite: invalid subject")
@@ -174,11 +162,7 @@ func confirmation(r reply) (Ack, error) {
 	return a.Ack, nil
 }
 
-// Fetch asks the durable pull consumer of the stream for its next message
-// and waits up to wait for it. ErrNoMessage means the consumer had none. A
-// message must be answered with Ack, Nak, InProgress or Term; one left
-// unanswered is delivered again when the consumer's acknowledgement wait
-// ends.
+// Fetch waits up to wait for the next message of a durable pull consumer.
 func (c *Client) Fetch(ctx context.Context, stream, consumer string, wait time.Duration) (Message, error) {
 	if !token(stream) || !token(consumer) {
 		return Message{}, errors.New("natslite: invalid stream or consumer name")
@@ -195,9 +179,8 @@ func (c *Client) Fetch(ctx context.Context, stream, consumer string, wait time.D
 	if err := c.send(l, fmt.Sprintf("PUB $JS.API.CONSUMER.MSG.NEXT.%s.%s %s %d\r\n%s\r\n", stream, consumer, to, len(body), body)); err != nil {
 		return Message{}, err
 	}
-	// The consumer delivers a stored message on its own subject with its
-	// acknowledgement subject as reply, also one an earlier request that
-	// ended here left behind; a status answer comes to this request's inbox.
+	// A message comes on its own subject, possibly one an abandoned earlier
+	// request left behind; a status comes on this request's inbox.
 	for {
 		r, err := c.await(ctx, l, func(r reply) bool {
 			return r.subject == to || r.status == "" && strings.HasPrefix(r.reply, "$JS.ACK.")
@@ -209,7 +192,7 @@ func (c *Client) Fetch(ctx context.Context, stream, consumer string, wait time.D
 		case "":
 			return Message{Subject: r.subject, Data: r.data, Header: r.header, ack: r.reply}, nil
 		case "100":
-			continue // a heartbeat: the request is still open
+			continue // idle heartbeat
 		case "404", "408":
 			return Message{}, ErrNoMessage
 		case "503":
@@ -220,11 +203,10 @@ func (c *Client) Fetch(ctx context.Context, stream, consumer string, wait time.D
 	}
 }
 
-// Ack tells the stream the message is handled, so it is not delivered again.
+// Ack tells the stream the message is handled.
 func (c *Client) Ack(ctx context.Context, m Message) error { return c.answer(ctx, m, "+ACK") }
 
-// Nak gives the message back to be delivered again after delay, or at once
-// when delay is zero.
+// Nak asks for the message again after delay, at once when it is zero.
 func (c *Client) Nak(ctx context.Context, m Message, delay time.Duration) error {
 	if delay <= 0 {
 		return c.answer(ctx, m, "-NAK")
@@ -232,19 +214,16 @@ func (c *Client) Nak(ctx context.Context, m Message, delay time.Duration) error 
 	return c.answer(ctx, m, fmt.Sprintf(`-NAK {"delay":%d}`, delay.Nanoseconds()))
 }
 
-// InProgress tells the stream the message is still being worked on, which
-// restarts its acknowledgement wait.
+// InProgress restarts the message's acknowledgement wait.
 func (c *Client) InProgress(ctx context.Context, m Message) error {
 	return c.answer(ctx, m, "+WPI")
 }
 
-// Term tells the stream never to deliver the message again, though it was
-// not handled: for a message that can never be.
+// Term tells the stream never to deliver the message again.
 func (c *Client) Term(ctx context.Context, m Message) error { return c.answer(ctx, m, "+TERM") }
 
-// answer publishes verb on the message's acknowledgement subject, which
-// works on any connection to the same server. The server does not confirm
-// it: a lost answer means the message is delivered again.
+// The server does not confirm an answer: a lost one means the message comes
+// again.
 func (c *Client) answer(ctx context.Context, m Message, verb string) error {
 	if !strings.HasPrefix(m.ack, "$JS.ACK.") || !validSubject(m.ack) {
 		return errors.New("natslite: the message has no acknowledgement subject")

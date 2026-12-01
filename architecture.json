@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "status": "active",
+  "sourceBudgetEnforcement": "advisory",
+  "sourceRoots": [
+    "."
+  ],
+  "sourceExtensions": [
+    "go"
+  ],
+  "ignoredDirectories": [
+    ".git",
+    ".direnv",
+    "result",
+    "vendor"
+  ],
+  "layers": [
+    {
+      "name": "natslite",
+      "packagePrefix": ".",
+      "responsibility": "The client: one connection to a NATS server, publishing to JetStream with confirmation, fetching from durable pull consumers and answering their messages. Standard library only.",
+      "allowedImports": [
+        "bufio",
+        "context",
+        "crypto/rand",
+        "encoding/hex",
+        "encoding/json",
+        "errors",
+        "fmt",
+        "io",
+        "net",
+        "strconv",
+        "strings",
+        "sync",
+        "testing",
+        "time"
+      ],
+      "verification": "go test -race ./..."
+    }
+  ],
+  "sourceBudgets": {
+    "production": {
+      "warning": 750,
+      "maximum": 1200
+    },
+    "facade": {
+      "warning": 250,
+      "maximum": 400
+    },
+    "test": {
+      "warning": 1000,
+      "maximum": 1800
+    }
+  },
+  "classification": {
+    "testPathPrefixes": [],
+    "testFileSuffixes": [
+      "_test.go"
+    ],
+    "facadeFiles": [],
+    "facadeDirectories": []
+  },
+  "forbiddenModuleNames": [
+    "common",
+    "helper",
+    "helpers",
+    "misc",
+    "utilities",
+    "utility",
+    "utils"
+  ],
+  "requiredDocuments": [
+    "AGENTS.md",
+    "README.md",
+    "architecture-exceptions.json",
+    "docs/architecture/README.md",
+    "docs/architecture/decisions/README.md"
+  ]
+}

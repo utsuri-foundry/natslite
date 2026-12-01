@@ -9,17 +9,24 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  verify:
+    name: make verify
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        go: ["1.22", "stable"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Verify in the pinned development shell
+        run: nix develop --no-write-lock-file --command make verify
+  floor:
+    name: go test (Go 1.24, the floor)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ matrix.go }}
-      - name: gofmt
-        run: test -z "$(gofmt -l .)"
-      - run: go vet ./...
-      - run: go test -race ./...
+          go-version: "1.24"
+      - run: go test ./...
