@@ -18,7 +18,7 @@ import (
 // delivery through the client's subscriptions as a server does. Publishes
 // are confirmed by a stream "S", except on no.stream (no responders),
 // refused.subject (a final error) and busy.subject (a temporary one). Each
-// fetch takes the next scripted answer:
+// fetch or request takes the next scripted answer:
 //
 //   - msg, plain: a stored message, with or without headers
 //   - 404, 408, 409, 503: that status
@@ -30,6 +30,7 @@ import (
 //   - long: a protocol line longer than the client accepts
 //   - silent: nothing
 //   - drop: the connection closes
+//   - reply: a request's answer, its subject and body joined by |
 //
 // With no answer left a fetch gets 404. keepSubs ignores UNSUB, as a server
 // that has not processed it yet; mute accepts and never greets.
@@ -247,6 +248,11 @@ func (s *fakeServer) serve(c net.Conn) {
 			case "silent":
 			case "drop":
 				return
+			case "reply":
+				if sid, ok := sidFor(to); ok {
+					a := f[1] + "|" + string(body[:size])
+					out("MSG %s %s %d\r\n%s\r\n", to, sid, len(a), a)
+				}
 			case "409":
 				status(to, "409 Consumer Deleted")
 			default:
@@ -729,5 +735,70 @@ func TestACancelledWriteNeverMovesTheNextDeadline(t *testing.T) {
 		if err := l.write(context.Background(), "PING\r\n"); err != nil {
 			t.Fatalf("write %d after a cancelled one: %v", i, err)
 		}
+	}
+}
+
+func TestRequestReturnsTheReply(t *testing.T) {
+	s := newServer(t, "reply", "reply")
+	c := s.client()
+	defer c.Close()
+	ctx := context.Background()
+	m, err := c.Request(ctx, "$JS.API.STREAM.MSG.GET.S", []byte(`{"seq":3}`))
+	if err != nil || string(m.Data) != `$JS.API.STREAM.MSG.GET.S|{"seq":3}` || !strings.HasPrefix(m.Subject, "_INBOX.") {
+		t.Fatalf("request = %+v, %v", m, err)
+	}
+	if m, err := c.Request(ctx, "a.b", nil); err != nil || string(m.Data) != "a.b|" {
+		t.Fatalf("second request = %+v, %v", m, err)
+	}
+	if n := s.count(); n != 1 {
+		t.Fatalf("connected %d times, want 1", n)
+	}
+}
+
+func TestRequestRefusals(t *testing.T) {
+	var status *StatusError
+	for _, c := range []struct {
+		answer string
+		check  func(error) bool
+	}{
+		{"503", func(err error) bool { return errors.Is(err, ErrNoResponders) }},
+		{"408 Request Timeout", func(err error) bool {
+			return errors.As(err, &status) && status.Code == "408" && status.Description == "Request Timeout"
+		}},
+		{"silent", func(err error) bool { return err != nil && strings.Contains(err.Error(), "no answer in time") }},
+	} {
+		s := newServer(t, c.answer)
+		cl := s.client()
+		cl.Timeout = 200 * time.Millisecond
+		if _, err := cl.Request(context.Background(), "a.b", nil); !c.check(err) {
+			t.Errorf("%s: %v", c.answer, err)
+		}
+		cl.Close()
+	}
+	s := newServer(t)
+	cl := s.client()
+	defer cl.Close()
+	if _, err := cl.Request(context.Background(), "a b", nil); err == nil || s.count() != 0 {
+		t.Fatalf("an invalid subject: %v, %d connections", err, s.count())
+	}
+}
+
+func TestRequestDialsAgainWhenTheConnectionDiedUnnoticed(t *testing.T) {
+	s := newServer(t, "reply", "reply")
+	c := s.client()
+	defer c.Close()
+	ctx := context.Background()
+	if _, err := c.Request(ctx, "a.b", nil); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.conns[0].Close()
+	s.mu.Unlock()
+	<-c.link.dead
+	if m, err := c.Request(ctx, "a.b", []byte("x")); err != nil || string(m.Data) != "a.b|x" {
+		t.Fatalf("request after the server dropped the connection: %+v, %v", m, err)
+	}
+	if n := s.count(); n != 2 {
+		t.Fatalf("connected %d times, want 2", n)
 	}
 }
