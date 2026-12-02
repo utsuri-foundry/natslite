@@ -18,7 +18,7 @@
     {
       "name": "natslite",
       "packagePrefix": ".",
-      "responsibility": "The client: one connection to a NATS server, publishing to JetStream with confirmation, fetching from durable pull consumers and answering their messages. Standard library only.",
+      "responsibility": "The client: one connection to a NATS server, publishing to JetStream with confirmation, fetching from durable pull consumers and answering their messages, and requests with their reply. Standard library only.",
       "allowedImports": [
         "bufio",
         "context",

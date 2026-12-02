@@ -41,7 +41,7 @@ type StatusError struct {
 }
 
 func (s *StatusError) Error() string {
-	return fmt.Sprintf("natslite: consumer answered %s %s", s.Code, s.Description)
+	return fmt.Sprintf("natslite: answered with status %s %s", s.Code, s.Description)
 }
 
 type Ack struct {

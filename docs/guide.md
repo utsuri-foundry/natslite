@@ -41,6 +41,16 @@ so a lost `Ack` means the message comes again after the consumer's
 acknowledgement wait. Handle messages idempotently. `Message.Meta` gives the
 delivery count and stream sequence.
 
+## Requests
+
+`Request` sends a message with a reply subject and returns the first reply,
+for example a stored message by sequence through
+`$JS.API.STREAM.MSG.GET.<stream>`. The reply is returned as it came: a
+JetStream API error is in its JSON body, not an error of the call. Like
+`Publish`, it sends once more when a connection kept open between calls turns
+out dead, so a request that is not safe to repeat may reach its responder
+twice.
+
 ## Cancellation and time
 
 Every call honours its context: the handshake, each write and each wait for
@@ -62,8 +72,9 @@ Inspect them with `errors.Is` and `errors.As`:
 | `ErrNoMessage` | Nothing came within the fetch's wait. |
 | `ErrNoConsumer` | No such stream or consumer, or JetStream is unavailable. |
 | `ErrNoStream` | No stream stores the subject, or JetStream is unavailable. |
+| `ErrNoResponders` | Nothing answers a request on the subject, or the user may not reach it. |
 | `*Refused` | The stream answered a publish with an error. `Temporary()` says whether a later retry may succeed; `ErrCode` is JetStream's own code. |
-| `*StatusError` | The consumer answered a fetch with another status, such as 409 Consumer Deleted. |
+| `*StatusError` | A fetch or a request was answered with another status, such as 409 Consumer Deleted. |
 | `context.Canceled`, `context.DeadlineExceeded` | The caller's context ended first. |
 
 Errors never repeat the password. `Addr` must be `host:port` and is refused,

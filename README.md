@@ -19,7 +19,8 @@ if err == nil {
 
 It publishes with a message id and waits for the stream to store the message,
 fetches the next message of a durable consumer, and acknowledges it, gives it
-back or drops it. That is all: no plain subscriptions, no stream or consumer
+back or drops it. It also makes a request and returns the reply, as for the
+JetStream API. That is all: no plain subscriptions, no stream or consumer
 management, no TLS.
 
 ```sh
